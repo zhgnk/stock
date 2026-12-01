@@ -152,7 +152,7 @@ const Rules = (() => {
   function validate(hand, cards, lead, trump) {
     if (!cards.length) return '请先选牌';
     if (new Set(cards).size !== cards.length || cards.some(id => !hand.includes(id))) return '所选牌不在手中';
-    if (!lead) return describe(cards, trump) ? '' : '首攻请选择单牌、对子、连续对子，或同一花色、同一主牌组的甩牌';
+    if (!lead) return describe(cards, trump) ? '' : '领牌请选择单牌、对子、连续对子，或同一牌组的甩牌';
     const d = describe(lead, trump);
     if (!d) return '首家牌型无效';
     if (cards.length !== d.n) return `本轮需要跟 ${d.n} 张牌`;
@@ -254,6 +254,12 @@ const Rules = (() => {
         const safe = hand.filter(id => group(id, trump) === g && level(id, trump) >= unknownMax).sort(byPower(trump));
         const distinct = safe.filter((id, i) => safe.findIndex(x => face(x) === face(id)) === i);
         if (safe.length >= 2 && describe(safe, trump).type === 'throw') moves.push(safe);
+        if (g !== 4 && safe.length > 3 && distinct.length < safe.length) {
+          const pairCards = groupPairs.filter(pair => level(pair[0], trump) >= unknownMax).flat();
+          if (pairCards.length >= 4 && pairCards.length < safe.length && describe(pairCards, trump).type === 'throw') moves.push(pairCards);
+          // Keep AAK available even when lower cards are also safe; leave AAKK intact here.
+          if (rank(safe[0]) === 14 && rank(safe[1]) === 14 && rank(safe[2]) === 13 && rank(safe[3]) !== 13) moves.push(safe.slice(0, 3));
+        }
         if (distinct.length >= 2) { moves.push(distinct); if (distinct.length > 2) moves.push(distinct.slice(0, 2)); }
         if (partialThrows && g === 4 && safe.length >= 4) {
           // Compare clearing some trumps while retaining entries with spending
@@ -331,6 +337,13 @@ const Rules = (() => {
         enumerate(0, 0, nSame, []);
         return [...results.values()];
       }
+    }
+    if (!structured && d.group !== 4 && d.n >= 3 && pairs(lead.cards || lead).length) {
+      // Include a reply that protects pairs even when the simulator samples very few moves.
+      const paired = new Set(pairs(hand).flat());
+      const suitOrder = id => group(id, trump) === d.group ? 0 : group(id, trump) === 4 ? 1 : 2;
+      add(hand.slice().sort((a, b) => suitOrder(a) - suitOrder(b) || Number(paired.has(a)) - Number(paired.has(b))
+        || value(a) - value(b) || level(a, trump) - level(b, trump) || face(a) - face(b)).slice(0, d.n));
     }
     for (let mode = 0; mode < (options.samples || 20); mode++) {
       let chosen = pick(pool, nSame, structured, structured && d.group === 4, trump, mode, random);
@@ -717,7 +730,16 @@ const Bot = (() => {
       score += threats === 0 ? 13 : -Math.min(12, threats * 1.6);
       if (description?.type === 'pair') score += 4;
       if (description?.type === 'tractor') score += cards.length * 3;
-      if (description?.type === 'throw') score += cards.length * 4;
+      if (description?.type === 'throw') {
+        score += cards.length * 4;
+        if (rivals && g !== 4 && playedProfile.pairs && playedProfile.pairs * 2 < cards.length) {
+          for (const rival of rivals) {
+            const suit = rival.filter(id => R.group(id, trump) === g), pairCount = R.pairs(suit).length;
+            // A separate pair lead forces a pair now. This throw lets the rival keep every pair.
+            if (pairCount && suit.length - 2 * pairCount >= cards.length) score -= 4;
+          }
+        }
+      }
       if (g === 4) {
         const mainCount = hand.filter(id => R.group(id, trump) === 4).length;
         score += player === dealer && mainCount >= hand.length * 0.48 ? 6 : -2;
@@ -1163,6 +1185,13 @@ const Bot = (() => {
       ? unseen.filter(id => otherSeats.some(player => mayHold(view, player, id, view.trump))) : unseen;
     const available = view.hand.length <= 7 ? smallMoves(view.hand, lead, view.trump, throwBlockers) : R.legalMoves(view.hand, lead, view.trump, { random, samples: 96, enumerate: view.hand.length <= 12 ? 1024 : 256, unseen: throwBlockers, partialThrows: true });
     const candidates = [...new Map(available.map(cards => [cards.map(R.face).sort((a, b) => a - b).join(','), cards])).values()];
+    const sideSequences = [];
+    if (!lead) for (const aces of R.pairs(view.hand)) {
+      const g = R.group(aces[0], view.trump);
+      if (g === 4 || R.rank(aces[0]) !== 14) continue;
+      const king = view.hand.filter(id => R.group(id, view.trump) === g && R.rank(id) === 13);
+      if (king.length === 1) sideSequences.push({ aces, king });
+    }
     const controlPlans = [];
     if (!lead && view.player === view.dealer && !openingPlans.length && view.hand.length > 12
       && Array.isArray(view.history) && view.history.length <= 2
@@ -1249,8 +1278,8 @@ const Bot = (() => {
         ? sideEntryLoss(view.hand, cards, view.trump, unseen) : 0;
       const mainEntryLoss = current && !sameTeam(view.player, current.player, view.dealer) && power <= R.strength(current.cards, lead, view.trump)
         ? trumpEntryLoss(view.hand, cards, view.trump, unseen) : 0;
-      const plan = openingPlans.find(plan => plan.first && (cards.length === 1 && cards[0] === plan.king[0]
-        || cards.length === 2 && cards.every(id => plan.aces.includes(id))));
+      const plan = sideSequences.find(plan => cards.length === 1 && cards[0] === plan.king[0]
+        || cards.length === 2 && cards.every(id => plan.aces.includes(id)));
       const nextLead = plan ? (cards.length === 1 ? plan.aces : plan.king) : controlPlans.find(plan => plan.first === cards)?.second || null;
       return { cards, nextLead, followUpSamples: 0, certainCapture, trumpShieldLoss, entryLoss, mainEntryLoss, captureSafe: 0, brokenPairs: structure.pairs - rest.pairs - played.pairs, brokenLinks: Math.max(0, structure.links - rest.links - played.links),
         preferred: defaultKeys.has(cards.map(R.face).sort((a, b) => a - b).join(',')), prior: prior(view.hand, cards, view.trick, view.player, view.dealer, view.trump, unseen, { support, profiles, followCeiling }), sampledPrior: 0, secured: 0, wins: 0, points: 0, visits: 0, exactVisits: 0, worstAdvantage: Infinity, outcomes: [] };
@@ -1316,7 +1345,7 @@ const Bot = (() => {
           let move = null;
           if (pending && sim.completed >= 1) {
             // Compare both orders of the two-round plan on the same deal.
-            // A lost opening trick cancels the follow-up immediately.
+            // Losing the first trick of the sequence cancels the follow-up.
             if (sim.completed === 1 && sim.turn === view.player && !sim.trick.length
               && !R.validate(sim.hands[sim.turn], pending, null, sim.trump)) { move = pending; followed = true; }
             pending = null;
@@ -1684,7 +1713,7 @@ const Rules = (() => {
   function validate(hand, cards, lead, trump) {
     if (!cards.length) return '请先选牌';
     if (new Set(cards).size !== cards.length || cards.some(id => !hand.includes(id))) return '所选牌不在手中';
-    if (!lead) return describe(cards, trump) ? '' : '首攻请选择单牌、对子、连续对子，或同一花色、同一主牌组的甩牌';
+    if (!lead) return describe(cards, trump) ? '' : '领牌请选择单牌、对子、连续对子，或同一牌组的甩牌';
     const d = describe(lead, trump);
     if (!d) return '首家牌型无效';
     if (cards.length !== d.n) return `本轮需要跟 ${d.n} 张牌`;
@@ -1786,6 +1815,12 @@ const Rules = (() => {
         const safe = hand.filter(id => group(id, trump) === g && level(id, trump) >= unknownMax).sort(byPower(trump));
         const distinct = safe.filter((id, i) => safe.findIndex(x => face(x) === face(id)) === i);
         if (safe.length >= 2 && describe(safe, trump).type === 'throw') moves.push(safe);
+        if (g !== 4 && safe.length > 3 && distinct.length < safe.length) {
+          const pairCards = groupPairs.filter(pair => level(pair[0], trump) >= unknownMax).flat();
+          if (pairCards.length >= 4 && pairCards.length < safe.length && describe(pairCards, trump).type === 'throw') moves.push(pairCards);
+          // Keep AAK available even when lower cards are also safe; leave AAKK intact here.
+          if (rank(safe[0]) === 14 && rank(safe[1]) === 14 && rank(safe[2]) === 13 && rank(safe[3]) !== 13) moves.push(safe.slice(0, 3));
+        }
         if (distinct.length >= 2) { moves.push(distinct); if (distinct.length > 2) moves.push(distinct.slice(0, 2)); }
         if (partialThrows && g === 4 && safe.length >= 4) {
           // Compare clearing some trumps while retaining entries with spending
@@ -1863,6 +1898,13 @@ const Rules = (() => {
         enumerate(0, 0, nSame, []);
         return [...results.values()];
       }
+    }
+    if (!structured && d.group !== 4 && d.n >= 3 && pairs(lead.cards || lead).length) {
+      // Include a reply that protects pairs even when the simulator samples very few moves.
+      const paired = new Set(pairs(hand).flat());
+      const suitOrder = id => group(id, trump) === d.group ? 0 : group(id, trump) === 4 ? 1 : 2;
+      add(hand.slice().sort((a, b) => suitOrder(a) - suitOrder(b) || Number(paired.has(a)) - Number(paired.has(b))
+        || value(a) - value(b) || level(a, trump) - level(b, trump) || face(a) - face(b)).slice(0, d.n));
     }
     for (let mode = 0; mode < (options.samples || 20); mode++) {
       let chosen = pick(pool, nSame, structured, structured && d.group === 4, trump, mode, random);
@@ -2249,7 +2291,16 @@ const Bot = (() => {
       score += threats === 0 ? 13 : -Math.min(12, threats * 1.6);
       if (description?.type === 'pair') score += 4;
       if (description?.type === 'tractor') score += cards.length * 3;
-      if (description?.type === 'throw') score += cards.length * 4;
+      if (description?.type === 'throw') {
+        score += cards.length * 4;
+        if (rivals && g !== 4 && playedProfile.pairs && playedProfile.pairs * 2 < cards.length) {
+          for (const rival of rivals) {
+            const suit = rival.filter(id => R.group(id, trump) === g), pairCount = R.pairs(suit).length;
+            // A separate pair lead forces a pair now. This throw lets the rival keep every pair.
+            if (pairCount && suit.length - 2 * pairCount >= cards.length) score -= 4;
+          }
+        }
+      }
       if (g === 4) {
         const mainCount = hand.filter(id => R.group(id, trump) === 4).length;
         score += player === dealer && mainCount >= hand.length * 0.48 ? 6 : -2;
@@ -2695,6 +2746,13 @@ const Bot = (() => {
       ? unseen.filter(id => otherSeats.some(player => mayHold(view, player, id, view.trump))) : unseen;
     const available = view.hand.length <= 7 ? smallMoves(view.hand, lead, view.trump, throwBlockers) : R.legalMoves(view.hand, lead, view.trump, { random, samples: 96, enumerate: view.hand.length <= 12 ? 1024 : 256, unseen: throwBlockers, partialThrows: true });
     const candidates = [...new Map(available.map(cards => [cards.map(R.face).sort((a, b) => a - b).join(','), cards])).values()];
+    const sideSequences = [];
+    if (!lead) for (const aces of R.pairs(view.hand)) {
+      const g = R.group(aces[0], view.trump);
+      if (g === 4 || R.rank(aces[0]) !== 14) continue;
+      const king = view.hand.filter(id => R.group(id, view.trump) === g && R.rank(id) === 13);
+      if (king.length === 1) sideSequences.push({ aces, king });
+    }
     const controlPlans = [];
     if (!lead && view.player === view.dealer && !openingPlans.length && view.hand.length > 12
       && Array.isArray(view.history) && view.history.length <= 2
@@ -2781,8 +2839,8 @@ const Bot = (() => {
         ? sideEntryLoss(view.hand, cards, view.trump, unseen) : 0;
       const mainEntryLoss = current && !sameTeam(view.player, current.player, view.dealer) && power <= R.strength(current.cards, lead, view.trump)
         ? trumpEntryLoss(view.hand, cards, view.trump, unseen) : 0;
-      const plan = openingPlans.find(plan => plan.first && (cards.length === 1 && cards[0] === plan.king[0]
-        || cards.length === 2 && cards.every(id => plan.aces.includes(id))));
+      const plan = sideSequences.find(plan => cards.length === 1 && cards[0] === plan.king[0]
+        || cards.length === 2 && cards.every(id => plan.aces.includes(id)));
       const nextLead = plan ? (cards.length === 1 ? plan.aces : plan.king) : controlPlans.find(plan => plan.first === cards)?.second || null;
       return { cards, nextLead, followUpSamples: 0, certainCapture, trumpShieldLoss, entryLoss, mainEntryLoss, captureSafe: 0, brokenPairs: structure.pairs - rest.pairs - played.pairs, brokenLinks: Math.max(0, structure.links - rest.links - played.links),
         preferred: defaultKeys.has(cards.map(R.face).sort((a, b) => a - b).join(',')), prior: prior(view.hand, cards, view.trick, view.player, view.dealer, view.trump, unseen, { support, profiles, followCeiling }), sampledPrior: 0, secured: 0, wins: 0, points: 0, visits: 0, exactVisits: 0, worstAdvantage: Infinity, outcomes: [] };
@@ -2848,7 +2906,7 @@ const Bot = (() => {
           let move = null;
           if (pending && sim.completed >= 1) {
             // Compare both orders of the two-round plan on the same deal.
-            // A lost opening trick cancels the follow-up immediately.
+            // Losing the first trick of the sequence cancels the follow-up.
             if (sim.completed === 1 && sim.turn === view.player && !sim.trick.length
               && !R.validate(sim.hands[sim.turn], pending, null, sim.trump)) { move = pending; followed = true; }
             pending = null;
@@ -3667,7 +3725,9 @@ globalThis.TractorAudio = (() => {
       title = state.turn === 0 ? state.auto ? '正在托管' : state.trick.length ? '轮到你跟牌' : '由你领牌' : `${NAMES[state.turn]}${busy ? '思考中' : '出牌中'}`;
       subtitle = state.trick.length ? `${R.typeName(R.describe(state.trick[0], state.trump))} · 跟 ${state.trick[0].cards.length} 张` : state.trickNo === 1 ? '庄家首攻' : '上一轮赢家领牌';
       if (state.turn === 0 && !state.auto) {
-        const canThrow = !state.trick.length && selected.size >= 2 && R.describe([...selected], state.trump, true);
+        const selectedLead = !state.trick.length && selected.size >= 2 && R.describe([...selected], state.trump);
+        const canThrow = Boolean(selectedLead);
+        if (selectedLead?.type === 'throw') subtitle = `${R.typeName(selectedLead)} · 跟牌无需出对子`;
         actions = button('hint', busy ? '思考中' : '提示', 'Lightbulb', '', busy) + button('clear', '', 'RotateCcw', '', !selected.size)
           + (canThrow ? button('throw', '甩牌', 'Layers') : '') + button('play', '出牌', 'ArrowUpRight', 'primary', !selected.size);
       }
@@ -3741,7 +3801,8 @@ globalThis.TractorAudio = (() => {
       <li>对子限同花同点。两对及以上连续对子组成拖拉机，按上述新牌序连接。同级牌先出者大。</li>
       <li>跟牌张数与首家一致。对子、拖拉机先跟同花色对子，不强制跟成拖拉机；花色不足补主，主不足才垫其他副牌。</li>
       <li>补主先出对子，主对子可自由选择；剩余单牌必须先从大到小出硬主，再任选其他软主。</li>
-      <li><b>只有每轮领牌才能甩牌，跟牌不算甩牌，也不进行甩牌失败判定。</b>主牌、副牌均可甩牌，可以含对子；甩出的对子按两张单牌计算。领牌选牌后点“甩牌”，按单牌组合处理；点“出牌”仍优先识别对子、拖拉机。跟甩牌没有对子或硬主优先，不需对子管住；有对应牌组先跟足，副牌不足先补任意主牌。其他人持有大于甩牌最小牌的同组牌，则甩牌失败。</li>
+      <li><b>同门副牌 AAK 可以一起领，只算三张甩牌。</b>跟家须先跟足这一门，有对子也可以跟三张散牌保对。单独领 AA 则是普通对子，有同门对子必须跟一对。可以先 AA 后 K，也可以先 K 后 AA，赢下第一轮才有权接着领。AAKK 仍可作拖拉机。主牌也可含对子甩出；只有领牌算甩牌。</li>
+      <li>点“甩牌”时，合法组合里的对子按两张单牌算；点“出牌”优先识别对子、拖拉机。跟甩牌无对子或硬主优先，须先跟足对应牌组，副牌不足先补任意主牌。只有合法甩牌才比较其他人手中的牌；有人持有大于所甩最小牌的同组牌，才算甩牌失败。</li>
       <li><b>甩牌失败者个人当局判负，不罚分；另一名闲家不受影响。</b>失败后改出最小一张，继续打完本局。</li>
       <li>同花色不足而夹带主牌不能管上；完全缺门才可能以全部主牌管上，且须满足对子或拖拉机结构。</li>
       <li>副牌单牌缺门可以自由出牌；主牌单牌有主必须跟主。</li>

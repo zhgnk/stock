@@ -450,13 +450,30 @@ const Bot = (() => {
     const known = new Set([...view.hand, ...view.played, ...(view.bottom || [])]);
     return R.deck().filter(id => !known.has(id));
   }
+  function withThrowLimits(view) {
+    if (view.throwLimits) return view;
+    const limits = Array.from({ length: 3 }, () => [20, 20, 20, 20, 20]);
+    // A failed throw is recorded as a single. Only an accepted lead certifies
+    // the two followers' ceilings; later plays can never add to their hands.
+    for (const { plays } of [...(view.history || []), { plays: view.trick || [] }]) {
+      const lead = plays[0], shape = lead && R.describe(lead, view.trump);
+      if (shape?.type !== 'throw') continue;
+      const minimum = Math.min(...lead.cards.map(id => R.level(id, view.trump)));
+      limits.forEach((limit, seat) => {
+        if (seat !== lead.player) limit[shape.group] = Math.min(limit[shape.group], minimum);
+      });
+    }
+    return { ...view, throwLimits: limits };
+  }
   function mayHold(view, player, id, trump) {
     return !(view.voids?.[player] || []).includes(R.group(id, trump))
+      && R.level(id, trump) <= (view.throwLimits?.[player][R.group(id, trump)] ?? 20)
       && (!R.hard(id) || R.level(id, trump) <= (view.hardCeilings?.[player] ?? 20))
       && !(view.forbiddenFaces?.[player] || []).includes(R.face(id))
       && !(view.shown || []).some(entry => entry.player !== player && entry.cards.includes(id));
   }
   function sampleHands(view, random, policySignals = []) {
+    view = withThrowLimits(view);
     const hands = [[], [], []];
     hands[view.player] = view.hand.slice();
     const unavailable = new Set([...view.hand, ...view.played, ...(view.bottom || [])]);
@@ -475,13 +492,9 @@ const Bot = (() => {
     const targets = [0, 1, 2].filter(p => p !== view.player).map(p => ({ p, count: view.counts[p] - hands[p].length }));
     if (!view.bottom) targets.push({ p: 3, count: 9 });
     if (targets.some(t => t.count < 0) || targets.reduce((s, t) => s + t.count, 0) !== unknown.length) return null;
-    // A throw still on the table has already passed the failure check. Neither
-    // follower can have a higher card in its group, including the last seat.
-    const tableLead = view.trick?.[0], thrown = tableLead && R.describe(tableLead, view.trump);
-    const throwMin = thrown?.type === 'throw' ? Math.min(...tableLead.cards.map(id => R.level(id, view.trump))) : null;
     const allowed = (id, p, assigned = []) => (!dealerShown.has(id) || p === view.dealer || p === 3)
-      && (throwMin === null || p === 3 || p === tableLead.player || R.group(id, view.trump) !== thrown.group || R.level(id, view.trump) <= throwMin)
       && (p === 3 || (!view.voids[p].includes(R.group(id, view.trump))
+        && R.level(id, view.trump) <= view.throwLimits[p][R.group(id, view.trump)]
         && (!R.hard(id) || R.level(id, view.trump) <= (view.hardCeilings?.[p] ?? 20))
         && !(view.forbiddenFaces?.[p] || []).includes(R.face(id))
         && (!(view.noPairs?.[p] || []).includes(R.group(id, view.trump))
@@ -856,8 +869,60 @@ const Bot = (() => {
     sim.completed++;
     return done;
   }
+  // Evaluate the contract before conserving a pair or declining to overtake
+  // a partner. Only public certainties count here; a pending opponent may cut.
+  function contractFollows(moves, trick, player, dealer, trump, ceiling, score, bid) {
+    if (!trick.length || !Number.isFinite(score) || moves.length < 2) return moves;
+    const gap = R.farmerTarget(bid || 120) - score;
+    if (gap <= 0) return moves;
+    const lead = trick[0], holder = trick[R.winningIndex(trick, trump)];
+    const high = R.strength(holder.cards, lead, trump);
+    const pot = trick.reduce((sum, p) => sum + R.points(p.cards), 0);
+    if (player !== dealer) {
+      const finish = moves.filter(cards => {
+        if (pot + R.points(cards) < gap) return false;
+        const power = R.strength(cards, lead, trump);
+        return (holder.player !== dealer || power > high) && Math.max(high, power) >= ceiling;
+      });
+      return finish.length ? finish : moves;
+    }
+    // If the dealer cannot beat the current farmer, a later farmer can
+    // change who wins the trick, but never which side collects the points.
+    const alive = moves.filter(cards => pot + R.points(cards) < gap || R.strength(cards, lead, trump) > high);
+    return alive.length ? alive : moves;
+  }
+  function contractChoices(view, moves, unseen, ceiling) {
+    const { player, dealer, trump, trick, farmerScore, bid } = view;
+    const gap = R.farmerTarget(bid) - farmerScore;
+    if (gap <= 0 || view.failed?.[dealer] || moves.length < 2) return moves;
+    const eligible = contractFollows(moves, trick, player, dealer, trump, ceiling, farmerScore, bid);
+    const lead = trick[0], defending = player !== dealer;
+    const holder = lead && trick[R.winningIndex(trick, trump)];
+    const high = holder && R.strength(holder.cards, lead, trump);
+    // A farmer's unknown pool already includes the bottom. Count it once
+    // even if a last-trick capture is unlikely: this must be an upper bound.
+    const left = R.points(view.hand) + R.points(unseen) + R.points(view.bottom || []);
+    const pot = trick.reduce((sum, p) => sum + R.points(p.cards), 0);
+    if (left + pot < gap) return moves;
+    const opponents = [0, 1, 2].filter(p => !sameTeam(p, player, dealer));
+    const locks = eligible.filter(cards => {
+      if (defending ? pot + R.points(cards) < gap : left - R.points(cards) >= gap) return false;
+      const power = R.strength(cards, lead || cards, trump);
+      if (!lead) return opponents.every(p => power >= replyCeiling(cards, trump, unseen, null, view, p));
+      const ours = sameTeam(holder.player, player, dealer) || power > high;
+      return ours && Math.max(high, power) >= ceiling;
+    });
+    if (locks.length) return locks;
+    if (defending && trick.length === 2 && holder.player === dealer) {
+      const alive = eligible.filter(cards => R.strength(cards, lead, trump) > high || left - R.points(cards) >= gap);
+      if (alive.length) return alive;
+    }
+    return eligible;
+  }
   function tacticalMoves(hand, moves, trick, player, dealer, trump, support = farmerSupport(trick, player, dealer, trump), unseen = null, context = {}) {
     if (!trick.length || !moves.length) return moves;
+    const ceiling = context.followCeiling ?? singleFollowCeiling(trick, player, dealer, trump, unseen);
+    moves = contractFollows(moves, trick, player, dealer, trump, ceiling, context.farmerScore, context.bid);
     const lead = trick[0], winner = trick[R.winningIndex(trick, trump)];
     const strength = R.strength(winner.cards, lead, trump);
     const winning = moves.filter(cards => R.strength(cards, lead, trump) > strength);
@@ -867,17 +932,7 @@ const Bot = (() => {
     const intact = cards => { const rest = handProfile(R.remove(hand, cards), trump), spent = handProfile(cards, trump);
       return before.pairs === rest.pairs + spent.pairs && before.links === rest.links + spent.links; };
     const pot = trick.reduce((sum, play) => sum + R.points(play.cards), 0);
-    const ceiling = context.followCeiling ?? singleFollowCeiling(trick, player, dealer, trump, unseen);
     if (!friendly && winning.length && (pot || winning.some(cards => R.points(cards) && R.strength(cards, lead, trump) >= ceiling))) {
-      // A certain capture that already breaks the contract can spend a pair.
-      const clinching = player !== dealer && Number.isFinite(context.farmerScore)
-        ? winning.filter(cards => R.strength(cards, lead, trump) >= ceiling
-          && context.farmerScore + pot + R.points(cards) >= R.farmerTarget(context.bid || 120)) : [];
-      if (clinching.length) {
-        const intactWins = clinching.filter(intact), choices = intactWins.length ? intactWins : clinching;
-        const minimum = Math.min(...choices.map(cards => R.strength(cards, lead, trump)));
-        return choices.filter(cards => R.strength(cards, lead, trump) === minimum);
-      }
       let captures = winning.filter(intact);
       if (captures.length) {
         const secure = captures.filter(cards => R.strength(cards, lead, trump) >= ceiling);
@@ -1019,7 +1074,8 @@ const Bot = (() => {
     // real decision. Structural sacrifices still compete by future hand value.
     const scoringCapture = winner && !sameTeam(sim.turn, winner.player, sim.dealer)
       && defaults.every(cards => winning.includes(cards)) && (sim.trick.some(play => R.points(play.cards)) || defaults.some(cards => R.points(cards)));
-    const moves = scoringCapture ? defaults : available;
+    const moves = scoringCapture ? defaults
+      : contractFollows(available, sim.trick, sim.turn, sim.dealer, sim.trump, followCeiling, sim.farmerScore, sim.bid);
     let best = moves[0], bestScore = -Infinity;
     const scored = [];
     for (const move of moves) {
@@ -1169,6 +1225,7 @@ const Bot = (() => {
   }
   function choose(view) {
     const started = performance.now();
+    view = withThrowLimits(view);
     const random = R.seeded(view.seed);
     const unseen = unknownCards(view);
     const lead = view.trick[0] || null;
@@ -1222,9 +1279,6 @@ const Bot = (() => {
       && R.group(lead.cards[0], view.trump) !== 4 && !sameTeam(view.player, current.player, view.dealer)
       && !view.hand.some(id => R.group(id, view.trump) === R.group(lead.cards[0], view.trump))
       && !R.points(lead.cards) && view.hand.length > 6;
-    const defaults = tacticalMoves(view.hand, candidates, view.trick, view.player, view.dealer, view.trump, support, unseen,
-      { view, followCeiling, farmerScore: view.farmerScore, bid: view.bid });
-    const defaultKeys = new Set(defaults.map(cards => cards.map(R.face).sort((a, b) => a - b).join(',')));
     // Last three cards: a teammate may have discarded the only face blocking
     // a side throw. Its other copy could be buried or still in their hand.
     // Keep this separate from proven throws; every failed attempt is a loss.
@@ -1255,6 +1309,11 @@ const Bot = (() => {
       }
     }
     if (!candidates.length) throw new Error('没有合法候选牌');
+    const safeChoices = bottomAttempt ? candidates.filter(cards => cards !== bottomAttempt) : candidates;
+    const viable = contractChoices(view, safeChoices, unseen, followCeiling);
+    const defaults = tacticalMoves(view.hand, viable, view.trick, view.player, view.dealer, view.trump, support, unseen,
+      { view, followCeiling, farmerScore: view.farmerScore, bid: view.bid });
+    const defaultKeys = new Set(defaults.map(cards => cards.map(R.face).sort((a, b) => a - b).join(',')));
     const limit = view.thinkMs || 6000, deadline = started + limit;
     // Every option is simulated. Lead and follow priors provide a conservative
     // baseline when paired outcomes cannot reliably distinguish the alternatives.
@@ -1263,10 +1322,8 @@ const Bot = (() => {
     const structure = handProfile(view.hand, view.trump);
     const opposingPairPossible = [0, 1, 2].some(player => !sameTeam(view.player, player, view.dealer)
       && !view.voids[player].includes(4) && !(view.noPairs?.[player] || []).includes(4)
-      && R.pairs(unseen).some(pair => R.group(pair[0], view.trump) === 4 && pair.every(id =>
-        !(view.forbiddenFaces?.[player] || []).includes(R.face(id))
-        && (!R.hard(id) || R.level(id, view.trump) <= (view.hardCeilings?.[player] ?? 20))
-        && !view.shown.some(entry => entry.player !== player && entry.cards.includes(id)))));
+      && R.pairs(unseen).some(pair => R.group(pair[0], view.trump) === 4
+        && pair.every(id => mayHold(view, player, id, view.trump))));
     const ranked = candidates.map(cards => {
       const remaining = R.remove(view.hand, cards), rest = handProfile(remaining, view.trump), played = handProfile(cards, view.trump);
       const trumpShieldLoss = opposingPairPossible && !rest.mainPairs && structure.mainPairs - played.mainPairs > 0
@@ -1309,6 +1366,10 @@ const Bot = (() => {
       }
     }
     let active = ranked.slice(), samples = 0, exactSamples = 0, nodes = 0;
+    // A repeated state has the same payoff across deals only if the bottom
+    // carries the same points. Keep reuse local to this bid, seat and turn.
+    const solvedByBottom = new Map();
+    let cachedStates = 0;
     // Finish at least one complete paired batch even if a slow device exceeds
     // the soft time budget. Forced moves also receive an actual win estimate.
     while (samples < (view.maxSamples || 512) && (!samples || performance.now() < deadline)) {
@@ -1322,7 +1383,11 @@ const Bot = (() => {
       let values = [], followUps = [], exact = sample.hands.every(hand => hand.length <= 6);
       if (exact) {
         const exactBudget = sample.hands.every(hand => hand.length <= 3) ? limit : Math.min(1500, limit * .25);
-        const search = { deadline: Math.min(deadline, performance.now() + exactBudget), nodes: 0, cache: new Map() };
+        if (cachedStates >= 30000) { solvedByBottom.clear(); cachedStates = 0; }
+        const bottomPoints = R.points(sample.bottom);
+        if (!solvedByBottom.has(bottomPoints)) solvedByBottom.set(bottomPoints, new Map());
+        const cache = solvedByBottom.get(bottomPoints), priorSize = cache.size;
+        const search = { deadline: Math.min(deadline, performance.now() + exactBudget), nodes: 0, cache };
         try {
           for (const candidate of active) {
             const fails = candidate.cards === bottomAttempt && R.throwFailure(bottomAttempt, sample.hands, view.player, view.trump);
@@ -1332,6 +1397,7 @@ const Bot = (() => {
           if (error !== searchExpired) throw error;
           exact = false; values = [];
         }
+        cachedStates += cache.size - priorSize;
         nodes += search.nodes;
       }
       if (!exact) for (const candidate of active) {
@@ -1404,7 +1470,8 @@ const Bot = (() => {
     // Before the dealer follows, unseen trumps do not mean the dealer is
     // certainly void. Use legal replies from the same possible deals to judge
     // feeding or a cheap relay; retain the public-safe default for tiny samples.
-    if (support && !support.safe && samples >= 6) baseline = ranked.slice().sort((a, b) => b.sampledPrior / b.visits - a.sampledPrior / a.visits || b.prior - a.prior)[0];
+    if (support && !support.safe && samples >= 6) baseline = ranked.filter(c => viable.includes(c.cards))
+      .sort((a, b) => b.sampledPrior / b.visits - a.sampledPrior / a.visits || b.prior - a.prior)[0];
     let economicalReason = null;
     // With a trumpless partner and several master trumps, cashing the trumps
     // together may leave no way back in. Try conceding the cheapest single
@@ -1421,7 +1488,7 @@ const Bot = (() => {
         && view.voids[view.dealer].includes(suit) && !R.pairs(sides).length) {
         const cheap = sides.slice().sort((a, b) => R.value(a) - R.value(b) || R.level(a, view.trump) - R.level(b, view.trump))[0];
         const probe = ranked.find(c => c.cards.length === 1 && c.cards[0] === cheap);
-        if (probe?.visits === samples && baseline.visits === samples
+        if (probe?.visits === samples && viable.includes(probe.cards) && baseline.visits === samples
           && probe.outcomes.every((value, i) => value > 0 || baseline.outcomes[i] < 0)
           && probe.wins > baseline.wins && probe.points >= baseline.points) {
           baseline = probe; economicalReason = 'retain-trumps-for-bottom';
@@ -1430,7 +1497,7 @@ const Bot = (() => {
     }
     const partnerCoverage = cooperate && samples >= 24 ? coverageTotals.map(total => total / samples) : null;
     if (partnerCoverage) {
-      const cover = cooperativeDiscard(view.hand, ranked.filter(candidate => candidate.visits === samples), baseline, view.trump, unseen, partnerCoverage);
+      const cover = cooperativeDiscard(view.hand, ranked.filter(candidate => candidate.visits === samples && viable.includes(candidate.cards)), baseline, view.trump, unseen, partnerCoverage);
       if (cover !== baseline) { baseline = cover; economicalReason = 'cooperative-suit-cover'; }
     }
     if (quietCut && samples >= 24 && baseline.certainCapture) {
@@ -1454,15 +1521,18 @@ const Bot = (() => {
       if (!competingOpening && plan.first) continue;
       const preferred = ranked.find(candidate => plan.first ? candidate.cards.length === 1 && candidate.cards[0] === plan.king[0]
         : candidate.cards.length === 2 && candidate.cards.every(id => plan.aces.includes(id)));
-      if (preferred) {
+      if (preferred && viable.includes(preferred.cards)) {
         // The low-risk baseline protects AA instead of rewarding a throw only
         // for shedding more cards. Paired terminal evidence can still overrule it.
         baseline = preferred; openingReason = plan.first ? 'opening-king-before-aces' : 'opening-aces-continuation'; break;
       }
     }
-    active.sort((a, b) => b.wins / b.visits - a.wins / a.visits || b.points / b.visits - a.points / a.visits || Number(b.preferred) - Number(a.preferred) || b.prior - a.prior);
+    const solved = fullyKnown && exactSamples === samples;
+    active.sort((a, b) => b.wins / b.visits - a.wins / a.visits || b.points / b.visits - a.points / a.visits
+      || (solved && (a.brokenLinks - b.brokenLinks || a.brokenPairs - b.brokenPairs))
+      || Number(b.preferred) - Number(a.preferred) || b.prior - a.prior);
     let best = active[0], selectionReason = 'ranked-outcomes';
-    if (baseline && !(fullyKnown && exactSamples === samples)) {
+    if (baseline && !solved) {
       best = baseline; selectionReason = openingReason || economicalReason || 'tactical-baseline';
       // Compare paired terminal outcomes, not two unrelated marginal rates.
       // This is a filter for simulation noise, not a calibrated real-game odds
@@ -1470,7 +1540,7 @@ const Bot = (() => {
       // Keep all legal options, including structural sacrifices and team relays.
       for (const candidate of active) {
         if (candidate === baseline) break;
-        if (candidate.cards === bottomAttempt) continue;
+        if (!viable.includes(candidate.cards)) continue;
         let gains = 0, losses = 0, points = 0, squares = 0;
         const halfWins = [0, 0], halfPoints = [0, 0], count = candidate.outcomes.length;
         for (let i = 0; i < count; i++) {
@@ -1483,7 +1553,19 @@ const Bot = (() => {
         }
         const discordant = gains + losses, mean = points / count;
         const error = count > 1 ? Math.sqrt(Math.max(0, squares - points * points / count) / (count - 1) / count) : Infinity;
-        const pairedWinEvidence = count >= 6 && discordant >= 6 && winBounds(gains, discordant).lower > 0.5 && halfWins.every(value => value > 0);
+        // Fully solved continuations have no rollout noise. A repeatable
+        // rescue with no lost contracts need not occur six times to count.
+        // Hidden deals are still uncertain: both halves must independently
+        // improve and a single sample never overrides the tactical play.
+        // A small batch is especially unreliable for giving away points on
+        // a trick already lost. Require the ordinary stronger test in that case.
+        const extraConcession = view.trick.length === 2 && !sameTeam(view.player, current.player, view.dealer)
+          && R.strength(candidate.cards, lead, view.trump) <= R.strength(current.cards, lead, view.trump)
+          && R.points(candidate.cards) > R.points(baseline.cards);
+        const solvedRescue = !extraConcession && count >= 4 && candidate.exactVisits === count && baseline.exactVisits === count
+          && losses === 0 && gains >= Math.max(2, Math.ceil(count / 8));
+        const pairedWinEvidence = halfWins.every(value => value > 0)
+          && (solvedRescue || count >= 6 && discordant >= 6 && winBounds(gains, discordant).lower > 0.5);
         const extraDamage = candidate.brokenPairs > baseline.brokenPairs || candidate.brokenLinks > baseline.brokenLinks;
         // A noisy points-only gain cannot justify breaking a pair/tractor when
         // a structurally intact follow already serves the team. Proven terminal
@@ -1566,7 +1648,7 @@ const Bot = (() => {
         if (winEvidence || pointEvidence) { best = candidate; selectionReason = winEvidence ? 'paired-win-advantage' : leadValueEvidence ? 'paired-lead-value' : 'paired-point-advantage'; break; }
       }
     }
-    if (bottomAttempt && samples >= 32 && exactSamples === samples) {
+    if (bottomAttempt && viable.length === safeChoices.length && samples >= 32 && exactSamples === samples) {
       const attempt = ranked.find(candidate => candidate.cards === bottomAttempt);
       const betterThanSingles = ranked.filter(candidate => candidate !== attempt).every(single => {
         let gains = 0, losses = 0;
@@ -2011,13 +2093,30 @@ const Bot = (() => {
     const known = new Set([...view.hand, ...view.played, ...(view.bottom || [])]);
     return R.deck().filter(id => !known.has(id));
   }
+  function withThrowLimits(view) {
+    if (view.throwLimits) return view;
+    const limits = Array.from({ length: 3 }, () => [20, 20, 20, 20, 20]);
+    // A failed throw is recorded as a single. Only an accepted lead certifies
+    // the two followers' ceilings; later plays can never add to their hands.
+    for (const { plays } of [...(view.history || []), { plays: view.trick || [] }]) {
+      const lead = plays[0], shape = lead && R.describe(lead, view.trump);
+      if (shape?.type !== 'throw') continue;
+      const minimum = Math.min(...lead.cards.map(id => R.level(id, view.trump)));
+      limits.forEach((limit, seat) => {
+        if (seat !== lead.player) limit[shape.group] = Math.min(limit[shape.group], minimum);
+      });
+    }
+    return { ...view, throwLimits: limits };
+  }
   function mayHold(view, player, id, trump) {
     return !(view.voids?.[player] || []).includes(R.group(id, trump))
+      && R.level(id, trump) <= (view.throwLimits?.[player][R.group(id, trump)] ?? 20)
       && (!R.hard(id) || R.level(id, trump) <= (view.hardCeilings?.[player] ?? 20))
       && !(view.forbiddenFaces?.[player] || []).includes(R.face(id))
       && !(view.shown || []).some(entry => entry.player !== player && entry.cards.includes(id));
   }
   function sampleHands(view, random, policySignals = []) {
+    view = withThrowLimits(view);
     const hands = [[], [], []];
     hands[view.player] = view.hand.slice();
     const unavailable = new Set([...view.hand, ...view.played, ...(view.bottom || [])]);
@@ -2036,13 +2135,9 @@ const Bot = (() => {
     const targets = [0, 1, 2].filter(p => p !== view.player).map(p => ({ p, count: view.counts[p] - hands[p].length }));
     if (!view.bottom) targets.push({ p: 3, count: 9 });
     if (targets.some(t => t.count < 0) || targets.reduce((s, t) => s + t.count, 0) !== unknown.length) return null;
-    // A throw still on the table has already passed the failure check. Neither
-    // follower can have a higher card in its group, including the last seat.
-    const tableLead = view.trick?.[0], thrown = tableLead && R.describe(tableLead, view.trump);
-    const throwMin = thrown?.type === 'throw' ? Math.min(...tableLead.cards.map(id => R.level(id, view.trump))) : null;
     const allowed = (id, p, assigned = []) => (!dealerShown.has(id) || p === view.dealer || p === 3)
-      && (throwMin === null || p === 3 || p === tableLead.player || R.group(id, view.trump) !== thrown.group || R.level(id, view.trump) <= throwMin)
       && (p === 3 || (!view.voids[p].includes(R.group(id, view.trump))
+        && R.level(id, view.trump) <= view.throwLimits[p][R.group(id, view.trump)]
         && (!R.hard(id) || R.level(id, view.trump) <= (view.hardCeilings?.[p] ?? 20))
         && !(view.forbiddenFaces?.[p] || []).includes(R.face(id))
         && (!(view.noPairs?.[p] || []).includes(R.group(id, view.trump))
@@ -2417,8 +2512,60 @@ const Bot = (() => {
     sim.completed++;
     return done;
   }
+  // Evaluate the contract before conserving a pair or declining to overtake
+  // a partner. Only public certainties count here; a pending opponent may cut.
+  function contractFollows(moves, trick, player, dealer, trump, ceiling, score, bid) {
+    if (!trick.length || !Number.isFinite(score) || moves.length < 2) return moves;
+    const gap = R.farmerTarget(bid || 120) - score;
+    if (gap <= 0) return moves;
+    const lead = trick[0], holder = trick[R.winningIndex(trick, trump)];
+    const high = R.strength(holder.cards, lead, trump);
+    const pot = trick.reduce((sum, p) => sum + R.points(p.cards), 0);
+    if (player !== dealer) {
+      const finish = moves.filter(cards => {
+        if (pot + R.points(cards) < gap) return false;
+        const power = R.strength(cards, lead, trump);
+        return (holder.player !== dealer || power > high) && Math.max(high, power) >= ceiling;
+      });
+      return finish.length ? finish : moves;
+    }
+    // If the dealer cannot beat the current farmer, a later farmer can
+    // change who wins the trick, but never which side collects the points.
+    const alive = moves.filter(cards => pot + R.points(cards) < gap || R.strength(cards, lead, trump) > high);
+    return alive.length ? alive : moves;
+  }
+  function contractChoices(view, moves, unseen, ceiling) {
+    const { player, dealer, trump, trick, farmerScore, bid } = view;
+    const gap = R.farmerTarget(bid) - farmerScore;
+    if (gap <= 0 || view.failed?.[dealer] || moves.length < 2) return moves;
+    const eligible = contractFollows(moves, trick, player, dealer, trump, ceiling, farmerScore, bid);
+    const lead = trick[0], defending = player !== dealer;
+    const holder = lead && trick[R.winningIndex(trick, trump)];
+    const high = holder && R.strength(holder.cards, lead, trump);
+    // A farmer's unknown pool already includes the bottom. Count it once
+    // even if a last-trick capture is unlikely: this must be an upper bound.
+    const left = R.points(view.hand) + R.points(unseen) + R.points(view.bottom || []);
+    const pot = trick.reduce((sum, p) => sum + R.points(p.cards), 0);
+    if (left + pot < gap) return moves;
+    const opponents = [0, 1, 2].filter(p => !sameTeam(p, player, dealer));
+    const locks = eligible.filter(cards => {
+      if (defending ? pot + R.points(cards) < gap : left - R.points(cards) >= gap) return false;
+      const power = R.strength(cards, lead || cards, trump);
+      if (!lead) return opponents.every(p => power >= replyCeiling(cards, trump, unseen, null, view, p));
+      const ours = sameTeam(holder.player, player, dealer) || power > high;
+      return ours && Math.max(high, power) >= ceiling;
+    });
+    if (locks.length) return locks;
+    if (defending && trick.length === 2 && holder.player === dealer) {
+      const alive = eligible.filter(cards => R.strength(cards, lead, trump) > high || left - R.points(cards) >= gap);
+      if (alive.length) return alive;
+    }
+    return eligible;
+  }
   function tacticalMoves(hand, moves, trick, player, dealer, trump, support = farmerSupport(trick, player, dealer, trump), unseen = null, context = {}) {
     if (!trick.length || !moves.length) return moves;
+    const ceiling = context.followCeiling ?? singleFollowCeiling(trick, player, dealer, trump, unseen);
+    moves = contractFollows(moves, trick, player, dealer, trump, ceiling, context.farmerScore, context.bid);
     const lead = trick[0], winner = trick[R.winningIndex(trick, trump)];
     const strength = R.strength(winner.cards, lead, trump);
     const winning = moves.filter(cards => R.strength(cards, lead, trump) > strength);
@@ -2428,17 +2575,7 @@ const Bot = (() => {
     const intact = cards => { const rest = handProfile(R.remove(hand, cards), trump), spent = handProfile(cards, trump);
       return before.pairs === rest.pairs + spent.pairs && before.links === rest.links + spent.links; };
     const pot = trick.reduce((sum, play) => sum + R.points(play.cards), 0);
-    const ceiling = context.followCeiling ?? singleFollowCeiling(trick, player, dealer, trump, unseen);
     if (!friendly && winning.length && (pot || winning.some(cards => R.points(cards) && R.strength(cards, lead, trump) >= ceiling))) {
-      // A certain capture that already breaks the contract can spend a pair.
-      const clinching = player !== dealer && Number.isFinite(context.farmerScore)
-        ? winning.filter(cards => R.strength(cards, lead, trump) >= ceiling
-          && context.farmerScore + pot + R.points(cards) >= R.farmerTarget(context.bid || 120)) : [];
-      if (clinching.length) {
-        const intactWins = clinching.filter(intact), choices = intactWins.length ? intactWins : clinching;
-        const minimum = Math.min(...choices.map(cards => R.strength(cards, lead, trump)));
-        return choices.filter(cards => R.strength(cards, lead, trump) === minimum);
-      }
       let captures = winning.filter(intact);
       if (captures.length) {
         const secure = captures.filter(cards => R.strength(cards, lead, trump) >= ceiling);
@@ -2580,7 +2717,8 @@ const Bot = (() => {
     // real decision. Structural sacrifices still compete by future hand value.
     const scoringCapture = winner && !sameTeam(sim.turn, winner.player, sim.dealer)
       && defaults.every(cards => winning.includes(cards)) && (sim.trick.some(play => R.points(play.cards)) || defaults.some(cards => R.points(cards)));
-    const moves = scoringCapture ? defaults : available;
+    const moves = scoringCapture ? defaults
+      : contractFollows(available, sim.trick, sim.turn, sim.dealer, sim.trump, followCeiling, sim.farmerScore, sim.bid);
     let best = moves[0], bestScore = -Infinity;
     const scored = [];
     for (const move of moves) {
@@ -2730,6 +2868,7 @@ const Bot = (() => {
   }
   function choose(view) {
     const started = performance.now();
+    view = withThrowLimits(view);
     const random = R.seeded(view.seed);
     const unseen = unknownCards(view);
     const lead = view.trick[0] || null;
@@ -2783,9 +2922,6 @@ const Bot = (() => {
       && R.group(lead.cards[0], view.trump) !== 4 && !sameTeam(view.player, current.player, view.dealer)
       && !view.hand.some(id => R.group(id, view.trump) === R.group(lead.cards[0], view.trump))
       && !R.points(lead.cards) && view.hand.length > 6;
-    const defaults = tacticalMoves(view.hand, candidates, view.trick, view.player, view.dealer, view.trump, support, unseen,
-      { view, followCeiling, farmerScore: view.farmerScore, bid: view.bid });
-    const defaultKeys = new Set(defaults.map(cards => cards.map(R.face).sort((a, b) => a - b).join(',')));
     // Last three cards: a teammate may have discarded the only face blocking
     // a side throw. Its other copy could be buried or still in their hand.
     // Keep this separate from proven throws; every failed attempt is a loss.
@@ -2816,6 +2952,11 @@ const Bot = (() => {
       }
     }
     if (!candidates.length) throw new Error('没有合法候选牌');
+    const safeChoices = bottomAttempt ? candidates.filter(cards => cards !== bottomAttempt) : candidates;
+    const viable = contractChoices(view, safeChoices, unseen, followCeiling);
+    const defaults = tacticalMoves(view.hand, viable, view.trick, view.player, view.dealer, view.trump, support, unseen,
+      { view, followCeiling, farmerScore: view.farmerScore, bid: view.bid });
+    const defaultKeys = new Set(defaults.map(cards => cards.map(R.face).sort((a, b) => a - b).join(',')));
     const limit = view.thinkMs || 6000, deadline = started + limit;
     // Every option is simulated. Lead and follow priors provide a conservative
     // baseline when paired outcomes cannot reliably distinguish the alternatives.
@@ -2824,10 +2965,8 @@ const Bot = (() => {
     const structure = handProfile(view.hand, view.trump);
     const opposingPairPossible = [0, 1, 2].some(player => !sameTeam(view.player, player, view.dealer)
       && !view.voids[player].includes(4) && !(view.noPairs?.[player] || []).includes(4)
-      && R.pairs(unseen).some(pair => R.group(pair[0], view.trump) === 4 && pair.every(id =>
-        !(view.forbiddenFaces?.[player] || []).includes(R.face(id))
-        && (!R.hard(id) || R.level(id, view.trump) <= (view.hardCeilings?.[player] ?? 20))
-        && !view.shown.some(entry => entry.player !== player && entry.cards.includes(id)))));
+      && R.pairs(unseen).some(pair => R.group(pair[0], view.trump) === 4
+        && pair.every(id => mayHold(view, player, id, view.trump))));
     const ranked = candidates.map(cards => {
       const remaining = R.remove(view.hand, cards), rest = handProfile(remaining, view.trump), played = handProfile(cards, view.trump);
       const trumpShieldLoss = opposingPairPossible && !rest.mainPairs && structure.mainPairs - played.mainPairs > 0
@@ -2870,6 +3009,10 @@ const Bot = (() => {
       }
     }
     let active = ranked.slice(), samples = 0, exactSamples = 0, nodes = 0;
+    // A repeated state has the same payoff across deals only if the bottom
+    // carries the same points. Keep reuse local to this bid, seat and turn.
+    const solvedByBottom = new Map();
+    let cachedStates = 0;
     // Finish at least one complete paired batch even if a slow device exceeds
     // the soft time budget. Forced moves also receive an actual win estimate.
     while (samples < (view.maxSamples || 512) && (!samples || performance.now() < deadline)) {
@@ -2883,7 +3026,11 @@ const Bot = (() => {
       let values = [], followUps = [], exact = sample.hands.every(hand => hand.length <= 6);
       if (exact) {
         const exactBudget = sample.hands.every(hand => hand.length <= 3) ? limit : Math.min(1500, limit * .25);
-        const search = { deadline: Math.min(deadline, performance.now() + exactBudget), nodes: 0, cache: new Map() };
+        if (cachedStates >= 30000) { solvedByBottom.clear(); cachedStates = 0; }
+        const bottomPoints = R.points(sample.bottom);
+        if (!solvedByBottom.has(bottomPoints)) solvedByBottom.set(bottomPoints, new Map());
+        const cache = solvedByBottom.get(bottomPoints), priorSize = cache.size;
+        const search = { deadline: Math.min(deadline, performance.now() + exactBudget), nodes: 0, cache };
         try {
           for (const candidate of active) {
             const fails = candidate.cards === bottomAttempt && R.throwFailure(bottomAttempt, sample.hands, view.player, view.trump);
@@ -2893,6 +3040,7 @@ const Bot = (() => {
           if (error !== searchExpired) throw error;
           exact = false; values = [];
         }
+        cachedStates += cache.size - priorSize;
         nodes += search.nodes;
       }
       if (!exact) for (const candidate of active) {
@@ -2965,7 +3113,8 @@ const Bot = (() => {
     // Before the dealer follows, unseen trumps do not mean the dealer is
     // certainly void. Use legal replies from the same possible deals to judge
     // feeding or a cheap relay; retain the public-safe default for tiny samples.
-    if (support && !support.safe && samples >= 6) baseline = ranked.slice().sort((a, b) => b.sampledPrior / b.visits - a.sampledPrior / a.visits || b.prior - a.prior)[0];
+    if (support && !support.safe && samples >= 6) baseline = ranked.filter(c => viable.includes(c.cards))
+      .sort((a, b) => b.sampledPrior / b.visits - a.sampledPrior / a.visits || b.prior - a.prior)[0];
     let economicalReason = null;
     // With a trumpless partner and several master trumps, cashing the trumps
     // together may leave no way back in. Try conceding the cheapest single
@@ -2982,7 +3131,7 @@ const Bot = (() => {
         && view.voids[view.dealer].includes(suit) && !R.pairs(sides).length) {
         const cheap = sides.slice().sort((a, b) => R.value(a) - R.value(b) || R.level(a, view.trump) - R.level(b, view.trump))[0];
         const probe = ranked.find(c => c.cards.length === 1 && c.cards[0] === cheap);
-        if (probe?.visits === samples && baseline.visits === samples
+        if (probe?.visits === samples && viable.includes(probe.cards) && baseline.visits === samples
           && probe.outcomes.every((value, i) => value > 0 || baseline.outcomes[i] < 0)
           && probe.wins > baseline.wins && probe.points >= baseline.points) {
           baseline = probe; economicalReason = 'retain-trumps-for-bottom';
@@ -2991,7 +3140,7 @@ const Bot = (() => {
     }
     const partnerCoverage = cooperate && samples >= 24 ? coverageTotals.map(total => total / samples) : null;
     if (partnerCoverage) {
-      const cover = cooperativeDiscard(view.hand, ranked.filter(candidate => candidate.visits === samples), baseline, view.trump, unseen, partnerCoverage);
+      const cover = cooperativeDiscard(view.hand, ranked.filter(candidate => candidate.visits === samples && viable.includes(candidate.cards)), baseline, view.trump, unseen, partnerCoverage);
       if (cover !== baseline) { baseline = cover; economicalReason = 'cooperative-suit-cover'; }
     }
     if (quietCut && samples >= 24 && baseline.certainCapture) {
@@ -3015,15 +3164,18 @@ const Bot = (() => {
       if (!competingOpening && plan.first) continue;
       const preferred = ranked.find(candidate => plan.first ? candidate.cards.length === 1 && candidate.cards[0] === plan.king[0]
         : candidate.cards.length === 2 && candidate.cards.every(id => plan.aces.includes(id)));
-      if (preferred) {
+      if (preferred && viable.includes(preferred.cards)) {
         // The low-risk baseline protects AA instead of rewarding a throw only
         // for shedding more cards. Paired terminal evidence can still overrule it.
         baseline = preferred; openingReason = plan.first ? 'opening-king-before-aces' : 'opening-aces-continuation'; break;
       }
     }
-    active.sort((a, b) => b.wins / b.visits - a.wins / a.visits || b.points / b.visits - a.points / a.visits || Number(b.preferred) - Number(a.preferred) || b.prior - a.prior);
+    const solved = fullyKnown && exactSamples === samples;
+    active.sort((a, b) => b.wins / b.visits - a.wins / a.visits || b.points / b.visits - a.points / a.visits
+      || (solved && (a.brokenLinks - b.brokenLinks || a.brokenPairs - b.brokenPairs))
+      || Number(b.preferred) - Number(a.preferred) || b.prior - a.prior);
     let best = active[0], selectionReason = 'ranked-outcomes';
-    if (baseline && !(fullyKnown && exactSamples === samples)) {
+    if (baseline && !solved) {
       best = baseline; selectionReason = openingReason || economicalReason || 'tactical-baseline';
       // Compare paired terminal outcomes, not two unrelated marginal rates.
       // This is a filter for simulation noise, not a calibrated real-game odds
@@ -3031,7 +3183,7 @@ const Bot = (() => {
       // Keep all legal options, including structural sacrifices and team relays.
       for (const candidate of active) {
         if (candidate === baseline) break;
-        if (candidate.cards === bottomAttempt) continue;
+        if (!viable.includes(candidate.cards)) continue;
         let gains = 0, losses = 0, points = 0, squares = 0;
         const halfWins = [0, 0], halfPoints = [0, 0], count = candidate.outcomes.length;
         for (let i = 0; i < count; i++) {
@@ -3044,7 +3196,19 @@ const Bot = (() => {
         }
         const discordant = gains + losses, mean = points / count;
         const error = count > 1 ? Math.sqrt(Math.max(0, squares - points * points / count) / (count - 1) / count) : Infinity;
-        const pairedWinEvidence = count >= 6 && discordant >= 6 && winBounds(gains, discordant).lower > 0.5 && halfWins.every(value => value > 0);
+        // Fully solved continuations have no rollout noise. A repeatable
+        // rescue with no lost contracts need not occur six times to count.
+        // Hidden deals are still uncertain: both halves must independently
+        // improve and a single sample never overrides the tactical play.
+        // A small batch is especially unreliable for giving away points on
+        // a trick already lost. Require the ordinary stronger test in that case.
+        const extraConcession = view.trick.length === 2 && !sameTeam(view.player, current.player, view.dealer)
+          && R.strength(candidate.cards, lead, view.trump) <= R.strength(current.cards, lead, view.trump)
+          && R.points(candidate.cards) > R.points(baseline.cards);
+        const solvedRescue = !extraConcession && count >= 4 && candidate.exactVisits === count && baseline.exactVisits === count
+          && losses === 0 && gains >= Math.max(2, Math.ceil(count / 8));
+        const pairedWinEvidence = halfWins.every(value => value > 0)
+          && (solvedRescue || count >= 6 && discordant >= 6 && winBounds(gains, discordant).lower > 0.5);
         const extraDamage = candidate.brokenPairs > baseline.brokenPairs || candidate.brokenLinks > baseline.brokenLinks;
         // A noisy points-only gain cannot justify breaking a pair/tractor when
         // a structurally intact follow already serves the team. Proven terminal
@@ -3127,7 +3291,7 @@ const Bot = (() => {
         if (winEvidence || pointEvidence) { best = candidate; selectionReason = winEvidence ? 'paired-win-advantage' : leadValueEvidence ? 'paired-lead-value' : 'paired-point-advantage'; break; }
       }
     }
-    if (bottomAttempt && samples >= 32 && exactSamples === samples) {
+    if (bottomAttempt && viable.length === safeChoices.length && samples >= 32 && exactSamples === samples) {
       const attempt = ranked.find(candidate => candidate.cards === bottomAttempt);
       const betterThanSingles = ranked.filter(candidate => candidate !== attempt).every(single => {
         let gains = 0, losses = 0;

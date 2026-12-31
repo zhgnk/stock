@@ -919,6 +919,34 @@ const Bot = (() => {
     }
     return eligible;
   }
+  // A sure winner can close the contract using a partner's scoring card.
+  // Checking one legal follow is cheap enough to sample separately even when
+  // the full continuations fit only a few deals in the time budget.
+  function closingFeed(view, unseen, leads, partner) {
+    const { player, dealer, trump, hand } = view;
+    const gap = R.farmerTarget(view.bid) - view.farmerScore;
+    if (player === dealer || view.trick.length || hand.length <= 7 || gap <= 0 || gap > 10
+      || view.failed?.some(Boolean)) return null;
+    const secure = leads.filter(c => !c.brokenPairs && !c.brokenLinks && c.cards.length === 1
+      && R.strength(c.cards, c.cards, trump) >= replyCeiling(c.cards, trump, unseen, null, view, dealer));
+    if (!secure.length || secure.some(c => R.points(c.cards) >= gap)) return null;
+    const random = R.seeded(view.seed + 4013);
+    const options = secure.map(candidate => ({ candidate, feeds: 0 }));
+    const samples = 192;
+    for (let i = 0; i < samples; i++) {
+      const deal = sampleHands(view, random);
+      if (!deal) return null;
+      const partnerHand = deal.hands[partner];
+      for (const option of options) {
+        const cards = option.candidate.cards, need = gap - R.points(cards);
+        if (partnerHand.some(id => R.value(id) >= need && !R.validate(partnerHand, [id], cards, trump))) option.feeds++;
+      }
+    }
+    const cost = option => R.level(option.candidate.cards[0], trump);
+    const best = options.sort((a, b) => b.feeds - a.feeds || cost(a) - cost(b))[0];
+    // A policy threshold, not a claim that the partner actually has the card.
+    return best.feeds * 2 >= samples ? { ...best, samples } : null;
+  }
   function tacticalMoves(hand, moves, trick, player, dealer, trump, support = farmerSupport(trick, player, dealer, trump), unseen = null, context = {}) {
     if (!trick.length || !moves.length) return moves;
     const ceiling = context.followCeiling ?? singleFollowCeiling(trick, player, dealer, trump, unseen);
@@ -1473,6 +1501,11 @@ const Bot = (() => {
     if (support && !support.safe && samples >= 6) baseline = ranked.filter(c => viable.includes(c.cards))
       .sort((a, b) => b.sampledPrior / b.visits - a.sampledPrior / a.visits || b.prior - a.prior)[0];
     let economicalReason = null;
+    const feed = closingFeed(view, unseen, leadDefaults, partner);
+    if (feed) {
+      baseline = feed.candidate;
+      economicalReason = 'secure-partner-finish';
+    }
     // With a trumpless partner and several master trumps, cashing the trumps
     // together may leave no way back in. Try conceding the cheapest single
     // in the dealer's void suit before drawing trumps. Check the same deals.
@@ -1641,7 +1674,7 @@ const Bot = (() => {
         // merely because it ALSO saved a few sampled games. Require a larger
         // paired batch and no observed lost wins; follow-play guards stay strict.
         const leadValueEvidence = !lead && count >= 16 && gains > 0 && losses === 0;
-        const pointEvidence = count >= 6 && (discordant === 0 || leadValueEvidence) && mean > 1.96 * error && halfPoints.every(value => value > 0)
+        const pointEvidence = !feed && count >= 6 && (discordant === 0 || leadValueEvidence) && mean > 1.96 * error && halfPoints.every(value => value > 0)
           && (!lead || !extraDamage || structuralProof) && (!missedFeed || structuralProof) && (!missedCapture || structuralProof) && (!lostEntry || structuralProof)
           && (!lostTrumpShield || structuralProof) && (!captureEconomyGuard || structuralProof) && (!coverageGuard || structuralProof) && !mainEntryWinGuard;
         candidate.evidence = { pairedSamples: count, gains, losses, meanPointGain: mean, pairedWinEvidence, winEvidence, pointEvidence, feedingWinGuard, entryWinGuard, mainEntryWinGuard, leadValueEvidence: Boolean(leadValueEvidence && pointEvidence), structuralGuard: Boolean(lead && extraDamage && !structuralProof), trumpShieldGuard: Boolean(lostTrumpShield && !structuralProof), feedingGuard: Boolean(missedFeed && !structuralProof), captureGuard: Boolean(missedCapture && !structuralProof), entryGuard: Boolean(lostEntry && !structuralProof), captureEconomyGuard: Boolean(captureEconomyGuard && !structuralProof), coverageGuard: Boolean(coverageGuard && !structuralProof) };
@@ -1664,6 +1697,7 @@ const Bot = (() => {
     }
     return { cards: best.cards, samples, exactSamples, nodes, candidates: candidates.length, winRate: best.wins / best.visits, expectedPoints: best.points / best.visits, winRateBounds: winBounds(best.wins, best.visits), verifiedException: !best.preferred && best.exactVisits === best.visits && best.worstAdvantage > 0, elapsed: performance.now() - started,
       selectionReason, baselineCards: baseline?.cards,
+      closingFeed: view.diagnostics && feed ? { feeds: feed.feeds, samples: feed.samples } : undefined,
       partnerCoverage: view.diagnostics ? partnerCoverage : undefined,
       openingPlans: view.diagnostics ? openingPlans : undefined,
       controlPlans: view.diagnostics ? controlPlans : undefined,
@@ -2562,6 +2596,34 @@ const Bot = (() => {
     }
     return eligible;
   }
+  // A sure winner can close the contract using a partner's scoring card.
+  // Checking one legal follow is cheap enough to sample separately even when
+  // the full continuations fit only a few deals in the time budget.
+  function closingFeed(view, unseen, leads, partner) {
+    const { player, dealer, trump, hand } = view;
+    const gap = R.farmerTarget(view.bid) - view.farmerScore;
+    if (player === dealer || view.trick.length || hand.length <= 7 || gap <= 0 || gap > 10
+      || view.failed?.some(Boolean)) return null;
+    const secure = leads.filter(c => !c.brokenPairs && !c.brokenLinks && c.cards.length === 1
+      && R.strength(c.cards, c.cards, trump) >= replyCeiling(c.cards, trump, unseen, null, view, dealer));
+    if (!secure.length || secure.some(c => R.points(c.cards) >= gap)) return null;
+    const random = R.seeded(view.seed + 4013);
+    const options = secure.map(candidate => ({ candidate, feeds: 0 }));
+    const samples = 192;
+    for (let i = 0; i < samples; i++) {
+      const deal = sampleHands(view, random);
+      if (!deal) return null;
+      const partnerHand = deal.hands[partner];
+      for (const option of options) {
+        const cards = option.candidate.cards, need = gap - R.points(cards);
+        if (partnerHand.some(id => R.value(id) >= need && !R.validate(partnerHand, [id], cards, trump))) option.feeds++;
+      }
+    }
+    const cost = option => R.level(option.candidate.cards[0], trump);
+    const best = options.sort((a, b) => b.feeds - a.feeds || cost(a) - cost(b))[0];
+    // A policy threshold, not a claim that the partner actually has the card.
+    return best.feeds * 2 >= samples ? { ...best, samples } : null;
+  }
   function tacticalMoves(hand, moves, trick, player, dealer, trump, support = farmerSupport(trick, player, dealer, trump), unseen = null, context = {}) {
     if (!trick.length || !moves.length) return moves;
     const ceiling = context.followCeiling ?? singleFollowCeiling(trick, player, dealer, trump, unseen);
@@ -3116,6 +3178,11 @@ const Bot = (() => {
     if (support && !support.safe && samples >= 6) baseline = ranked.filter(c => viable.includes(c.cards))
       .sort((a, b) => b.sampledPrior / b.visits - a.sampledPrior / a.visits || b.prior - a.prior)[0];
     let economicalReason = null;
+    const feed = closingFeed(view, unseen, leadDefaults, partner);
+    if (feed) {
+      baseline = feed.candidate;
+      economicalReason = 'secure-partner-finish';
+    }
     // With a trumpless partner and several master trumps, cashing the trumps
     // together may leave no way back in. Try conceding the cheapest single
     // in the dealer's void suit before drawing trumps. Check the same deals.
@@ -3284,7 +3351,7 @@ const Bot = (() => {
         // merely because it ALSO saved a few sampled games. Require a larger
         // paired batch and no observed lost wins; follow-play guards stay strict.
         const leadValueEvidence = !lead && count >= 16 && gains > 0 && losses === 0;
-        const pointEvidence = count >= 6 && (discordant === 0 || leadValueEvidence) && mean > 1.96 * error && halfPoints.every(value => value > 0)
+        const pointEvidence = !feed && count >= 6 && (discordant === 0 || leadValueEvidence) && mean > 1.96 * error && halfPoints.every(value => value > 0)
           && (!lead || !extraDamage || structuralProof) && (!missedFeed || structuralProof) && (!missedCapture || structuralProof) && (!lostEntry || structuralProof)
           && (!lostTrumpShield || structuralProof) && (!captureEconomyGuard || structuralProof) && (!coverageGuard || structuralProof) && !mainEntryWinGuard;
         candidate.evidence = { pairedSamples: count, gains, losses, meanPointGain: mean, pairedWinEvidence, winEvidence, pointEvidence, feedingWinGuard, entryWinGuard, mainEntryWinGuard, leadValueEvidence: Boolean(leadValueEvidence && pointEvidence), structuralGuard: Boolean(lead && extraDamage && !structuralProof), trumpShieldGuard: Boolean(lostTrumpShield && !structuralProof), feedingGuard: Boolean(missedFeed && !structuralProof), captureGuard: Boolean(missedCapture && !structuralProof), entryGuard: Boolean(lostEntry && !structuralProof), captureEconomyGuard: Boolean(captureEconomyGuard && !structuralProof), coverageGuard: Boolean(coverageGuard && !structuralProof) };
@@ -3307,6 +3374,7 @@ const Bot = (() => {
     }
     return { cards: best.cards, samples, exactSamples, nodes, candidates: candidates.length, winRate: best.wins / best.visits, expectedPoints: best.points / best.visits, winRateBounds: winBounds(best.wins, best.visits), verifiedException: !best.preferred && best.exactVisits === best.visits && best.worstAdvantage > 0, elapsed: performance.now() - started,
       selectionReason, baselineCards: baseline?.cards,
+      closingFeed: view.diagnostics && feed ? { feeds: feed.feeds, samples: feed.samples } : undefined,
       partnerCoverage: view.diagnostics ? partnerCoverage : undefined,
       openingPlans: view.diagnostics ? openingPlans : undefined,
       controlPlans: view.diagnostics ? controlPlans : undefined,
